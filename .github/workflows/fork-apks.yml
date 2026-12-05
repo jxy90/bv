@@ -153,7 +153,7 @@ jobs:
             target="$GITHUB_SHA"
             if [ "$app" = newbv ]; then
               ref_api="repos/$GITHUB_REPOSITORY/git/ref/heads/newbv"
-              branch_commit="$(gh api "$ref_api" --jq '.object.sha' 2>/dev/null || true)"
+              branch_commit="$(gh api "$ref_api" --jq '.object.sha' 2>/dev/null)" || branch_commit=''
               if [ -z "$branch_commit" ]; then
                 if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
                     -f ref=refs/heads/newbv -f sha="$source_commit" >/dev/null; then
@@ -165,7 +165,7 @@ jobs:
                     echo '::warning::Could not create newbv source branch; the release notes retain the upstream commit.'
                   fi
                 fi
-                branch_commit="$(gh api "$ref_api" --jq '.object.sha' 2>/dev/null || true)"
+                branch_commit="$(gh api "$ref_api" --jq '.object.sha' 2>/dev/null)" || branch_commit=''
               fi
               if [ "$branch_commit" = "$source_commit" ]; then
                 target="$source_commit"

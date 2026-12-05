@@ -37,11 +37,15 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: 'no'
-          packages: 'platforms;android-36 build-tools;36.0.0'
+      - name: Use hosted Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -f "$sdk/platforms/android-36/android.jar" ] || [ ! -x "$sdk/build-tools/36.0.0/apksigner" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" 'platforms;android-36' 'build-tools;36.0.0'
+          fi
+          printf 'ANDROID_HOME=%s\n' "$sdk" >> "$GITHUB_ENV"
       - name: Build and verify signed APK
         env:
           APP: ${{ matrix.app }}

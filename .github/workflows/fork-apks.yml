@@ -1,0 +1,191 @@
+name: Build fork APKs
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: bv
+            repository: jxy90/bv
+            ref: ${{ github.sha }}
+            java: '21'
+            submodules: recursive
+          - app: newbv
+            repository: Frost819/newBV
+            ref: dd6a8f5ee10aa49368c1950c706459c65660cc11
+            java: '17'
+            submodules: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          submodules: ${{ matrix.submodules }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Install Android build requirements
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Build and verify signed APK
+        env:
+          APP: ${{ matrix.app }}
+          SOURCE_REPOSITORY: ${{ matrix.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gate='isMainlandChina|RegionBlockScreen|cdn-cgi/trace|locCheckUrls'
+          if [ "$APP" = bv ]; then
+            source_paths=(':(glob)app/*/src/main/kotlin/**/activities/MainActivity.kt')
+            package='dev.aaa1115910.bv.jxy90'
+            task='assembleDefaultRelease'
+            output='app/build/outputs/apk/default/release'
+            pattern='*_universal.apk'
+          else
+            source_paths=('*.kt' '*.java')
+            package='dev.frost819.newbv.jxy90'
+            task='assembleRelease'
+            output='app/build/outputs/apk/release'
+            pattern='*.apk'
+            export NEWBV_VERSION_BASE=1.2.2
+          fi
+          if git grep -nE "$gate" -- "${source_paths[@]}"; then
+            echo '::error::A startup region check still matches the audited patterns.'
+            exit 1
+          fi
+
+          python3 - "$APP" "$package" <<'PY'
+          from pathlib import Path
+          import sys
+
+          app, package = sys.argv[1:]
+          path = Path('app/build.gradle.kts')
+          text = path.read_text(encoding='utf-8')
+          attribute = {'bv': 'appId', 'newbv': 'applicationId'}[app]
+          original = f'applicationId = AppConfiguration.{attribute}'
+          if text.count(original) != 1:
+              raise SystemExit('Expected exactly one application ID assignment')
+          path.write_text(text.replace(original, f'applicationId = "{package}"'), encoding='utf-8')
+          PY
+
+          keystore="$RUNNER_TEMP/$APP-fork.p12"
+          trap 'rm -f -- "$keystore" signing.properties' EXIT
+          pass="$(openssl rand -hex 24)"
+          keytool -genkeypair -storetype PKCS12 -keystore "$keystore" \
+            -storepass "$pass" -keypass "$pass" -alias fork-release -keyalg RSA \
+            -keysize 2048 -validity 10000 -dname 'CN=Fork APK build' -noprompt
+          if [ "$APP" = bv ]; then
+            printf 'keystore.path=%s\nkeystore.pwd=%s\nkeystore.alias=fork-release\nkeystore.alias_pwd=%s\n' \
+              "$keystore" "$pass" "$pass" > signing.properties
+          else
+            printf 'releaseStoreFile=%s\nreleaseStorePassword=%s\nreleaseKeyAlias=fork-release\nreleaseKeyPassword=%s\n' \
+              "$keystore" "$pass" "$pass" > signing.properties
+          fi
+          unset pass
+
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace "$task"
+          mapfile -t apks < <(find "$output" -maxdepth 1 -type f -name "$pattern")
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected one APK under $output, got ${#apks[@]}."
+            exit 1
+          fi
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs "${apks[0]}"
+          "$tools/aapt" dump badging "${apks[0]}" > "$RUNNER_TEMP/$APP-badging.txt"
+          grep -F "package: name='$package'" "$RUNNER_TEMP/$APP-badging.txt"
+
+          mkdir -p dist
+          cp "${apks[0]}" "dist/$APP-fork.apk"
+          git rev-parse HEAD > "dist/$APP-source.txt"
+          printf '%s\n' "$SOURCE_REPOSITORY" >> "dist/$APP-source.txt"
+          (cd dist && sha256sum "$APP-fork.apk" > "$APP-fork.apk.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-${{ matrix.app }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified APKs
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verified-*
+          path: verified
+      - name: Publish installable APKs and source references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          published=0
+          for app in bv newbv; do
+            dir="verified/verified-$app"
+            [ -f "$dir/$app-fork.apk" ] || continue
+            (cd "$dir" && sha256sum --check "$app-fork.apk.sha256")
+            source_commit="$(sed -n '1p' "$dir/$app-source.txt")"
+            source_repo="$(sed -n '2p' "$dir/$app-source.txt")"
+            target="$GITHUB_SHA"
+            if [ "$app" = newbv ]; then
+              ref_api="repos/$GITHUB_REPOSITORY/git/ref/heads/newbv"
+              branch_commit="$(gh api "$ref_api" --jq '.object.sha' 2>/dev/null || true)"
+              if [ -z "$branch_commit" ]; then
+                if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                    -f ref=refs/heads/newbv -f sha="$source_commit" >/dev/null; then
+                  mirror="$RUNNER_TEMP/newbv-source"
+                  git init --quiet "$mirror"
+                  git -C "$mirror" fetch --no-tags --depth=1 https://github.com/Frost819/newBV.git "$source_commit"
+                  gh auth setup-git --hostname github.com
+                  if ! git -C "$mirror" push "https://github.com/$GITHUB_REPOSITORY.git" "$source_commit:refs/heads/newbv"; then
+                    echo '::warning::Could not create newbv source branch; the release notes retain the upstream commit.'
+                  fi
+                fi
+                branch_commit="$(gh api "$ref_api" --jq '.object.sha' 2>/dev/null || true)"
+              fi
+              if [ "$branch_commit" = "$source_commit" ]; then
+                target="$source_commit"
+              elif [ -n "$branch_commit" ]; then
+                echo '::warning::Existing newbv branch differs from the build source and was preserved.'
+              fi
+            fi
+            tag="$app-fork-$GITHUB_RUN_ID"
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              notes="$RUNNER_TEMP/$app-release-notes.md"
+              {
+                printf 'Source: https://github.com/%s/commit/%s\n\n' "$source_repo" "$source_commit"
+                if [ "$app" = bv ]; then
+                  printf 'The BV mobile and TV startup region checks were removed.\n\n'
+                else
+                  printf 'The selected newBV source had no matching client startup region check.\n\n'
+                fi
+                printf 'This prerelease uses a fork-specific application ID and a signing key generated for this build. A future build with a different key requires a fresh installation.\n'
+              } > "$notes"
+              gh release create "$tag" "$dir/$app-fork.apk" "$dir/$app-fork.apk.sha256" \
+                --repo "$GITHUB_REPOSITORY" --target "$target" --title "$app fork APK" \
+                --prerelease --notes-file "$notes"
+            fi
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets
+            published=$((published + 1))
+          done
+          if [ "$published" -ne 2 ]; then
+            echo "::error::Published $published of 2 requested APKs. Check the failed build job."
+            exit 1
+          fi
